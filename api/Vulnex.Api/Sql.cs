@@ -17,6 +17,22 @@ public interface IDbFactory
 
 public static class Sql
 {
+    public static T Transaction<T>(DbConnection c, Func<DbTransaction, T> action)
+    {
+        using var tx = c.BeginTransaction();
+        try
+        {
+            var result = action(tx);
+            tx.Commit();
+            return result;
+        }
+        catch
+        {
+            tx.Rollback();
+            throw;
+        }
+    }
+
     public static string UtcNow() =>
         DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + "+00:00";
 
@@ -36,8 +52,11 @@ public static class Sql
     }
 
     public static List<Row> Query(DbConnection c, string sql, params (string, object?)[] ps)
+        => Query(c, sql, null, ps);
+
+    public static List<Row> Query(DbConnection c, string sql, DbTransaction? tx, params (string, object?)[] ps)
     {
-        using var cmd = Build(c, sql, ps);
+        using var cmd = Build(c, sql, ps, tx);
         using var r = cmd.ExecuteReader();
         var rows = new List<Row>();
         while (r.Read())
@@ -53,9 +72,19 @@ public static class Sql
     public static Row? One(DbConnection c, string sql, params (string, object?)[] ps) =>
         Query(c, sql, ps).FirstOrDefault();
 
+    public static Row? One(DbConnection c, string sql, DbTransaction? tx, params (string, object?)[] ps) =>
+        Query(c, sql, tx, ps).FirstOrDefault();
+
     public static long Count(DbConnection c, string sql, params (string, object?)[] ps)
     {
         using var cmd = Build(c, sql, ps);
+        var v = cmd.ExecuteScalar();
+        return v is null or DBNull ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
+    }
+
+    public static long Count(DbConnection c, string sql, DbTransaction? tx, params (string, object?)[] ps)
+    {
+        using var cmd = Build(c, sql, ps, tx);
         var v = cmd.ExecuteScalar();
         return v is null or DBNull ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
     }
@@ -66,10 +95,22 @@ public static class Sql
         return cmd.ExecuteNonQuery();
     }
 
+    public static int Exec(DbConnection c, string sql, DbTransaction? tx, params (string, object?)[] ps)
+    {
+        using var cmd = Build(c, sql, ps, tx);
+        return cmd.ExecuteNonQuery();
+    }
+
     /// <summary>INSERT ... RETURNING id, for tables with an integer id column.</summary>
     public static long Insert(DbConnection c, string sql, params (string, object?)[] ps)
     {
         using var cmd = Build(c, sql.TrimEnd().TrimEnd(';') + " RETURNING id", ps);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public static long Insert(DbConnection c, string sql, DbTransaction? tx, params (string, object?)[] ps)
+    {
+        using var cmd = Build(c, sql.TrimEnd().TrimEnd(';') + " RETURNING id", ps, tx);
         return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 

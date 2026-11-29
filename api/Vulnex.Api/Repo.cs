@@ -317,6 +317,24 @@ public static class Repo
             "SELECT * FROM findings WHERE cve_id = @c AND COALESCE(branch, '') = @b AND COALESCE(spec_path, '') = @s ORDER BY id DESC LIMIT 1",
             ("c", cveId), ("b", branch), ("s", specPath));
 
+    /// <summary>Locks the stable finding row used to serialize ownership and assignment workflows.</summary>
+    public static Row? LockFindingAt(DbConnection c, DbTransaction tx, string cveId, string branch, string specPath) =>
+        Sql.One(c,
+            "SELECT * FROM findings WHERE cve_id = @c AND COALESCE(branch, '') = @b AND COALESCE(spec_path, '') = @s ORDER BY id DESC LIMIT 1 FOR UPDATE",
+            tx, ("c", cveId), ("b", branch ?? ""), ("s", specPath ?? ""));
+
+    public static Row? LockFinding(DbConnection c, DbTransaction tx, string cveId, string? package, string? specPath)
+    {
+        if (!string.IsNullOrEmpty(specPath))
+            return Sql.One(c, "SELECT * FROM findings WHERE cve_id = @c AND spec_path = @s LIMIT 1 FOR UPDATE",
+                tx, ("c", cveId), ("s", specPath));
+        if (!string.IsNullOrEmpty(package))
+            return Sql.One(c, "SELECT * FROM findings WHERE cve_id = @c AND package_name = @p ORDER BY confidence DESC LIMIT 1 FOR UPDATE",
+                tx, ("c", cveId), ("p", package));
+        return Sql.One(c, "SELECT * FROM findings WHERE cve_id = @c ORDER BY confidence DESC LIMIT 1 FOR UPDATE",
+            tx, ("c", cveId));
+    }
+
     public static Row? GetFinding(DbConnection c, string cveId, string? package, string? specPath)
     {
         Row? row;
@@ -341,7 +359,7 @@ public static class Repo
     }
 
     // -- assignments ----------------------------------------------------------
-    public static Row CreateAssignment(DbConnection c, string cveId, string packageName, string targetRepo, string notes, string assignee)
+    public static Row CreateAssignment(DbConnection c, string cveId, string packageName, string targetRepo, string notes, string assignee, DbTransaction? tx = null)
     {
         var now = Sql.UtcNow();
         Sql.Exec(c,
@@ -349,14 +367,16 @@ public static class Repo
             "VALUES (@c, @p, @t, 'queued', @n, @a, @now, @now) " +
             "ON CONFLICT(cve_id, package_name) DO UPDATE SET status='queued', notes=excluded.notes, " +
             "updated_at=excluded.updated_at, target_repo=excluded.target_repo, assignee_email=excluded.assignee_email",
+            tx,
             ("c", cveId), ("p", packageName), ("t", targetRepo), ("n", notes), ("a", assignee), ("now", now));
-        return Sql.One(c, "SELECT * FROM assignments WHERE cve_id = @c AND package_name = @p", ("c", cveId), ("p", packageName))!;
+        return Sql.One(c, "SELECT * FROM assignments WHERE cve_id = @c AND package_name = @p", tx, ("c", cveId), ("p", packageName))!;
     }
 
     /// <summary>Point an existing assignment at someone else (or nobody). Does nothing when there is no assignment row.</summary>
-    public static void SetAssignee(DbConnection c, string cveId, string packageName, string email) =>
+    public static void SetAssignee(DbConnection c, string cveId, string packageName, string email, DbTransaction? tx = null) =>
         Sql.Exec(c,
             "UPDATE assignments SET assignee_email = @a, updated_at = @now WHERE cve_id = @c AND package_name = @p",
+            tx,
             ("a", email), ("now", Sql.UtcNow()), ("c", cveId), ("p", packageName));
 
     public static List<Row> ListAssignments(DbConnection c)
@@ -381,34 +401,44 @@ public static class Repo
         return rows;
     }
 
-    public static Row? GetAssignment(DbConnection c, long id)
+    public static Row? GetAssignment(DbConnection c, long id, DbTransaction? tx = null)
     {
-        var row = Sql.One(c, "SELECT * FROM assignments WHERE id = @i", ("i", (int)id));
+        var row = Sql.One(c, "SELECT * FROM assignments WHERE id = @i", tx, ("i", (int)id));
         if (row is null) return null;
-        row["comments"] = Sql.Query(c, "SELECT * FROM assignment_comments WHERE assignment_id = @i ORDER BY id", ("i", (int)id));
+        row["comments"] = Sql.Query(c, "SELECT * FROM assignment_comments WHERE assignment_id = @i ORDER BY id", tx, ("i", (int)id));
         return row;
     }
 
-    public static Row? AddComment(DbConnection c, long assignmentId, string body, string author)
+    public static Row? LockAssignment(DbConnection c, long id, DbTransaction tx)
+    {
+        var row = Sql.One(c, "SELECT * FROM assignments WHERE id = @i FOR UPDATE", tx, ("i", (int)id));
+        if (row is null) return null;
+        row["comments"] = Sql.Query(c, "SELECT * FROM assignment_comments WHERE assignment_id = @i ORDER BY id", tx, ("i", (int)id));
+        return row;
+    }
+
+    public static Row? AddComment(DbConnection c, long assignmentId, string body, string author, DbTransaction? tx = null)
     {
         var now = Sql.UtcNow();
         var id = Sql.Insert(c,
             "INSERT INTO assignment_comments (assignment_id, author, body, created_at) VALUES (@a, @au, @b, @now)",
+            tx,
             ("a", (int)assignmentId), ("au", author), ("b", body), ("now", now));
-        Sql.Exec(c, "UPDATE assignments SET updated_at = @now WHERE id = @a", ("now", now), ("a", (int)assignmentId));
-        return Sql.One(c, "SELECT * FROM assignment_comments WHERE id = @i", ("i", (int)id));
+        Sql.Exec(c, "UPDATE assignments SET updated_at = @now WHERE id = @a", tx, ("now", now), ("a", (int)assignmentId));
+        return Sql.One(c, "SELECT * FROM assignment_comments WHERE id = @i", tx, ("i", (int)id));
     }
 
-    public static Row? UpdateAssignment(DbConnection c, long id, string status)
+    public static Row? UpdateAssignment(DbConnection c, long id, string status, DbTransaction? tx = null)
     {
         Sql.Exec(c, "UPDATE assignments SET status = @s, updated_at = @now WHERE id = @i",
+            tx,
             ("s", status), ("now", Sql.UtcNow()), ("i", (int)id));
-        return Sql.One(c, "SELECT * FROM assignments WHERE id = @i", ("i", (int)id));
+        return Sql.One(c, "SELECT * FROM assignments WHERE id = @i", tx, ("i", (int)id));
     }
 
     // -- finding triage -------------------------------------------------------
-    public static Row? GetTriage(DbConnection c, string cveId, string branch, string specPath) =>
-        Sql.One(c, "SELECT * FROM finding_triage WHERE cve_id = @c AND branch = @b AND spec_path = @s",
+    public static Row? GetTriage(DbConnection c, string cveId, string branch, string specPath, DbTransaction? tx = null) =>
+        Sql.One(c, "SELECT * FROM finding_triage WHERE cve_id = @c AND branch = @b AND spec_path = @s", tx,
             ("c", cveId), ("b", branch ?? ""), ("s", specPath ?? ""));
 
     public static Dictionary<FindingKey, Row> TriageIndex(DbConnection c)
@@ -420,18 +450,19 @@ public static class Repo
     }
 
     public static Row UpsertTriage(DbConnection c, string cveId, string branch, string specPath,
-        IDictionary<string, object?> fields) =>
-        UpsertTriage(c, cveId, branch, specPath, fields.Select(kv => (kv.Key, kv.Value)));
+        IDictionary<string, object?> fields, DbTransaction? tx = null) =>
+        UpsertTriage(c, cveId, branch, specPath, fields.Select(kv => (kv.Key, kv.Value)), tx);
 
     /// <summary>Create or partially update the triage record for one finding.</summary>
     public static Row UpsertTriage(DbConnection c, string cveId, string branch, string specPath,
-        IEnumerable<(string Field, object? Value)> fields)
+        IEnumerable<(string Field, object? Value)> fields, DbTransaction? tx = null)
     {
+        if (tx is null) return Sql.Transaction(c, own => UpsertTriage(c, cveId, branch, specPath, fields, own));
         branch ??= ""; specPath ??= "";
         var updates = fields.Where(f => TriageFields.Contains(f.Field)).ToList();
         var now = Sql.UtcNow();
-        if (GetTriage(c, cveId, branch, specPath) is null)
-            Sql.Exec(c, "INSERT INTO finding_triage (cve_id, branch, spec_path, updated_at) VALUES (@c, @b, @s, @now)",
+        if (GetTriage(c, cveId, branch, specPath, tx) is null)
+            Sql.Exec(c, "INSERT INTO finding_triage (cve_id, branch, spec_path, updated_at) VALUES (@c, @b, @s, @now)", tx,
                 ("c", cveId), ("b", branch), ("s", specPath), ("now", now));
         if (updates.Count > 0)
         {
@@ -445,18 +476,20 @@ public static class Repo
             ps.Add(("now", now)); ps.Add(("c", cveId)); ps.Add(("b", branch)); ps.Add(("s", specPath));
             Sql.Exec(c,
                 $"UPDATE finding_triage SET {string.Join(", ", sets)}, updated_at = @now WHERE cve_id = @c AND branch = @b AND spec_path = @s",
+                tx,
                 ps.ToArray());
         }
-        return GetTriage(c, cveId, branch, specPath) ?? new Row();
+        return GetTriage(c, cveId, branch, specPath, tx) ?? new Row();
     }
 
     public static Row? AddFindingComment(DbConnection c, string cveId, string branch, string specPath, string body,
-        string author = "admin", string kind = "comment")
+        string author = "admin", string kind = "comment", DbTransaction? tx = null)
     {
         var id = Sql.Insert(c,
             "INSERT INTO finding_comments (cve_id, branch, spec_path, kind, author, body, created_at) VALUES (@c, @b, @s, @k, @a, @body, @now)",
+            tx,
             ("c", cveId), ("b", branch ?? ""), ("s", specPath ?? ""), ("k", kind), ("a", author), ("body", body), ("now", Sql.UtcNow()));
-        return Sql.One(c, "SELECT * FROM finding_comments WHERE id = @i", ("i", (int)id));
+        return Sql.One(c, "SELECT * FROM finding_comments WHERE id = @i", tx, ("i", (int)id));
     }
 
     public static List<Row> FindingComments(DbConnection c, string cveId, string? branch, string? specPath) =>
@@ -465,7 +498,7 @@ public static class Repo
 
     // -- disputes -------------------------------------------------------------
     public static Row CreateDispute(DbConnection c, Row finding, string reason, string requestedBy,
-        string firstUnaffectedVersion, bool neverApplicable, string status)
+        string firstUnaffectedVersion, bool neverApplicable, string status, DbTransaction? tx = null)
     {
         var now = Sql.UtcNow();
         var decidedBy = status != "pending" ? requestedBy : "";
@@ -473,19 +506,24 @@ public static class Repo
             "INSERT INTO disputes (cve_id, branch, spec_path, package_name, package_version, severity, reason, " +
             "first_unaffected_version, never_applicable, status, requested_by, requested_at, decided_by, decided_at) " +
             "VALUES (@c, @b, @s, @pn, @pv, @sev, @reason, @fuv, @na, @status, @rb, @now, @db, @da)",
+            tx,
             ("c", finding.Str("cve_id")), ("b", finding.Str("branch")), ("s", finding.Str("spec_path")),
             ("pn", finding.Get("package_name")), ("pv", finding.Get("package_version")), ("sev", finding.Get("severity")),
             ("reason", reason), ("fuv", firstUnaffectedVersion ?? ""), ("na", neverApplicable ? 1 : 0), ("status", status),
             ("rb", requestedBy), ("now", now), ("db", decidedBy), ("da", status != "pending" ? now : null));
-        return GetDispute(c, id) ?? new Row();
+        return GetDispute(c, id, tx) ?? new Row();
     }
 
-    public static Row? GetDispute(DbConnection c, long id) =>
-        Sql.One(c, "SELECT * FROM disputes WHERE id = @i", ("i", (int)id));
+    public static Row? GetDispute(DbConnection c, long id, DbTransaction? tx = null) =>
+        Sql.One(c, "SELECT * FROM disputes WHERE id = @i", tx, ("i", (int)id));
 
-    public static Row? PendingDispute(DbConnection c, string cveId, string branch, string specPath) =>
+    public static Row? LockDispute(DbConnection c, DbTransaction tx, long id) =>
+        Sql.One(c, "SELECT * FROM disputes WHERE id = @i FOR UPDATE", tx, ("i", (int)id));
+
+    public static Row? PendingDispute(DbConnection c, string cveId, string branch, string specPath, DbTransaction? tx = null) =>
         Sql.One(c,
             "SELECT * FROM disputes WHERE cve_id = @c AND branch = @b AND spec_path = @s AND status = 'pending' ORDER BY id DESC LIMIT 1",
+            tx,
             ("c", cveId), ("b", branch ?? ""), ("s", specPath ?? ""));
 
     public static (List<Row> Rows, long Total) ListDisputes(DbConnection c, string status, string search, int limit, int offset)
@@ -513,12 +551,13 @@ public static class Repo
         return counts;
     }
 
-    public static Row? DecideDispute(DbConnection c, long id, string status, string decidedBy, string note)
+    public static Row? DecideDispute(DbConnection c, long id, string status, string decidedBy, string note, DbTransaction? tx = null)
     {
         var n = Sql.Exec(c,
             "UPDATE disputes SET status = @s, decided_by = @by, decided_at = @now, decision_note = @note WHERE id = @i AND status = 'pending'",
+            tx,
             ("s", status), ("by", decidedBy), ("now", Sql.UtcNow()), ("note", note), ("i", (int)id));
-        return n > 0 ? GetDispute(c, id) : null;
+        return n > 0 ? GetDispute(c, id, tx) : null;
     }
 
     public static Dictionary<FindingKey, Row> DisputeIndex(DbConnection c)

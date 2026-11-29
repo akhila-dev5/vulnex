@@ -149,15 +149,15 @@ public static class Endpoints
         }
     }
 
-    static Row ApplyApprovedDispute(DbConnection conn, Row dispute)
+    static Row ApplyApprovedDispute(DbConnection conn, DbTransaction tx, Row dispute)
     {
         var comment = Repo.AddFindingComment(conn, dispute.Str("cve_id"), dispute.Str("branch"), dispute.Str("spec_path"),
-            dispute.Str("reason"), dispute.Str("requested_by").Length > 0 ? dispute.Str("requested_by") : "developer", "dispute");
+            dispute.Str("reason"), dispute.Str("requested_by").Length > 0 ? dispute.Str("requested_by") : "developer", "dispute", tx);
         var record = Repo.UpsertTriage(conn, dispute.Str("cve_id"), dispute.Str("branch"), dispute.Str("spec_path"),
             new Dictionary<string, object?>
             {
                 ["triage_status"] = "disputed", ["resolution_status"] = "disputed", ["package_name"] = dispute.Str("package_name"),
-            });
+            }, tx);
         return new Row { ["comment"] = comment, ["triage"] = record };
     }
 
@@ -477,15 +477,18 @@ public static class Endpoints
             var cveId = payload.CveId.ToUpperInvariant();
             var requester = auth.ActorIdentity(req, role);
             using var conn = db.Open();
-            var finding = Repo.GetFindingAt(conn, cveId, payload.Branch, payload.SpecPath);
-            if (finding is null) throw new HttpError(404, "Finding not found");
-            if (Repo.PendingDispute(conn, cveId, payload.Branch, payload.SpecPath) is not null)
-                throw new HttpError(409, "A dispute for this package is already waiting for approval.");
-            var auto = Roles.Has(role, "approve_dispute");
-            var dispute = Repo.CreateDispute(conn, finding, reason, requester, payload.NeverApplicable ? "" : version,
-                payload.NeverApplicable, auto ? "approved" : "pending");
-            var applied = auto ? ApplyApprovedDispute(conn, dispute) : new Row();
-            return Ok(Merge(new Row { ["dispute"] = dispute, ["approved"] = auto }, applied));
+            return Sql.Transaction(conn, tx =>
+            {
+                var finding = Repo.LockFindingAt(conn, tx, cveId, payload.Branch, payload.SpecPath);
+                if (finding is null) throw new HttpError(404, "Finding not found");
+                if (Repo.PendingDispute(conn, cveId, payload.Branch, payload.SpecPath, tx) is not null)
+                    throw new HttpError(409, "A dispute for this package is already waiting for approval.");
+                var auto = Roles.Has(role, "approve_dispute");
+                var dispute = Repo.CreateDispute(conn, finding, reason, requester, payload.NeverApplicable ? "" : version,
+                    payload.NeverApplicable, auto ? "approved" : "pending", tx);
+                var applied = auto ? ApplyApprovedDispute(conn, tx, dispute) : new Row();
+                return Ok(Merge(new Row { ["dispute"] = dispute, ["approved"] = auto }, applied));
+            });
         });
 
         app.MapGet("/api/disputes", (IDbFactory db, string? status, string? search, int page = 1, int limit = 50) =>
@@ -506,11 +509,18 @@ public static class Endpoints
             var payload = await OptionalBody<DisputeDecision>(req) ?? new DisputeDecision();
             var decider = auth.ActorIdentity(req, role);
             using var conn = db.Open();
-            if (Repo.GetDispute(conn, dispute_id) is null) throw new HttpError(404, "Dispute not found");
-            var dispute = Repo.DecideDispute(conn, dispute_id, status, decider, Trimmed(payload.Note));
-            if (dispute is null) throw new HttpError(409, "This dispute has already been decided.");
-            var applied = status == "approved" ? ApplyApprovedDispute(conn, dispute) : new Row();
-            return Ok(Merge(new Row { ["dispute"] = dispute }, applied));
+            return Sql.Transaction(conn, tx =>
+            {
+                var initial = Repo.GetDispute(conn, dispute_id, tx);
+                if (initial is null) throw new HttpError(404, "Dispute not found");
+                if (Repo.LockFindingAt(conn, tx, initial.Str("cve_id"), initial.Str("branch"), initial.Str("spec_path")) is null)
+                    throw new HttpError(404, "Finding not found");
+                if (Repo.LockDispute(conn, tx, dispute_id) is null) throw new HttpError(404, "Dispute not found");
+                var dispute = Repo.DecideDispute(conn, dispute_id, status, decider, Trimmed(payload.Note), tx);
+                if (dispute is null) throw new HttpError(409, "This dispute has already been decided.");
+                var applied = status == "approved" ? ApplyApprovedDispute(conn, tx, dispute) : new Row();
+                return Ok(Merge(new Row { ["dispute"] = dispute }, applied));
+            });
         }
 
         app.MapPost("/api/disputes/{dispute_id:long}/approve", (HttpRequest req, IDbFactory db, AuthService auth, long dispute_id) =>
@@ -569,14 +579,14 @@ public static class Endpoints
 
         // Who holds a package: the administrator's assignment if there is one, otherwise whoever claimed it
         // (the same rule Workflows and the CVE pages use). Returns the package name too.
-        static (string Package, string Holder) HeldBy(DbConnection conn, string cveId, string branch, string specPath)
+        static (string Package, string Holder) HeldBy(DbConnection conn, DbTransaction tx, string cveId, string branch, string specPath)
         {
-            var finding = Repo.GetFindingAt(conn, cveId, branch, specPath)
+            var finding = Repo.LockFindingAt(conn, tx, cveId, branch, specPath)
                           ?? throw new HttpError(404, "Finding not found");
             var package = finding.Str("package_name");
-            var assigned = Trimmed(Sql.One(conn, "SELECT assignee_email FROM assignments WHERE cve_id = @c AND package_name = @p",
+            var assigned = Trimmed(Sql.One(conn, "SELECT assignee_email FROM assignments WHERE cve_id = @c AND package_name = @p", tx,
                 ("c", cveId), ("p", package))?.Str("assignee_email")).ToLowerInvariant();
-            var claimed = Trimmed(Repo.GetTriage(conn, cveId, branch, specPath)?.Str("owner")).ToLowerInvariant();
+            var claimed = Trimmed(Repo.GetTriage(conn, cveId, branch, specPath, tx)?.Str("owner")).ToLowerInvariant();
             return (package, assigned.Length > 0 ? assigned : claimed);
         }
 
@@ -588,15 +598,21 @@ public static class Endpoints
             var payload = await Body<FindingRef>(req);
             var cveId = payload.CveId.ToUpperInvariant();
             using var conn = db.Open();
-            var (package, holder) = HeldBy(conn, cveId, payload.Branch, payload.SpecPath);
-            if (holder == me)
-                return Ok(new Row { ["triage"] = Repo.GetTriage(conn, cveId, payload.Branch, payload.SpecPath) ?? new Row(), ["previous_owner"] = holder });
-            var record = Repo.UpsertTriage(conn, cveId, payload.Branch, payload.SpecPath, new Dictionary<string, object?> { ["owner"] = me });
-            Repo.SetAssignee(conn, cveId, package, me);
-            // Taking a package from someone leaves a record, so the previous holder can see what happened.
-            if (holder.Length > 0)
-                Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, $"Reclaimed by {me} from {holder}.", me, "reclaim");
-            return Ok(new Row { ["triage"] = record, ["previous_owner"] = holder });
+            return Sql.Transaction(conn, tx =>
+            {
+                var (package, holder) = HeldBy(conn, tx, cveId, payload.Branch, payload.SpecPath);
+                if (holder == me)
+                {
+                    var same = Repo.GetTriage(conn, cveId, payload.Branch, payload.SpecPath, tx) ?? new Row();
+                    return Ok(new Row { ["triage"] = same, ["previous_owner"] = holder });
+                }
+                var record = Repo.UpsertTriage(conn, cveId, payload.Branch, payload.SpecPath, new Dictionary<string, object?> { ["owner"] = me }, tx);
+                Repo.SetAssignee(conn, cveId, package, me, tx);
+                // Taking a package from someone leaves a record, so the previous holder can see what happened.
+                if (holder.Length > 0)
+                    Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, $"Reclaimed by {me} from {holder}.", me, "reclaim", tx);
+                return Ok(new Row { ["triage"] = record, ["previous_owner"] = holder });
+            });
         });
 
         // Release: only the holder (or the administrator) can. The package goes to a developer from the
@@ -615,19 +631,22 @@ public static class Endpoints
             if (!nobody && !Roles.AssignableEmails.Contains(target))
                 throw new HttpError(400, "Choose a developer from the list.");
             using var conn = db.Open();
-            var (package, holder) = HeldBy(conn, cveId, payload.Branch, payload.SpecPath);
-            if (holder.Length == 0) throw new HttpError(409, "Nobody holds this package, so there is nothing to release.");
-            if (holder != me && role != Cfg.RoleAdmin)
-                throw new HttpError(409, $"Held by {holder}; only they or the administrator can release it.");
-            if (!nobody && target == holder) throw new HttpError(400, "That developer already holds this package.");
-            var newOwner = nobody ? "" : target;
-            var record = Repo.UpsertTriage(conn, cveId, payload.Branch, payload.SpecPath, new Dictionary<string, object?> { ["owner"] = newOwner });
-            Repo.SetAssignee(conn, cveId, package, newOwner);
-            var note = nobody
-                ? $"Released by {me} with no owner (N/A). Reason: {reason}"
-                : $"Released by {me} to {target}." + (reason.Length > 0 ? $" Note: {reason}" : "");
-            var comment = Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, note, me, "release");
-            return Ok(new Row { ["triage"] = record, ["owner"] = newOwner, ["comment"] = comment });
+            return Sql.Transaction(conn, tx =>
+            {
+                var (package, holder) = HeldBy(conn, tx, cveId, payload.Branch, payload.SpecPath);
+                if (holder.Length == 0) throw new HttpError(409, "Nobody holds this package, so there is nothing to release.");
+                if (holder != me && role != Cfg.RoleAdmin)
+                    throw new HttpError(409, $"Held by {holder}; only they or the administrator can release it.");
+                if (!nobody && target == holder) throw new HttpError(400, "That developer already holds this package.");
+                var newOwner = nobody ? "" : target;
+                var record = Repo.UpsertTriage(conn, cveId, payload.Branch, payload.SpecPath, new Dictionary<string, object?> { ["owner"] = newOwner }, tx);
+                Repo.SetAssignee(conn, cveId, package, newOwner, tx);
+                var note = nobody
+                    ? $"Released by {me} with no owner (N/A). Reason: {reason}"
+                    : $"Released by {me} to {target}." + (reason.Length > 0 ? $" Note: {reason}" : "");
+                var comment = Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, note, me, "release", tx);
+                return Ok(new Row { ["triage"] = record, ["owner"] = newOwner, ["comment"] = comment });
+            });
         });
 
         app.MapGet("/api/workflows", (HttpRequest req, IDbFactory db, AuthService auth) =>
@@ -790,14 +809,17 @@ public static class Endpoints
             if (assignee.Length > 0 && !Roles.AssignableEmails.Contains(assignee))
                 throw new HttpError(400, "Choose an assignee from the configured demo assignment list.");
             using var conn = db.Open();
-            var finding = Repo.GetFinding(conn, payload.CveId.ToUpperInvariant(), payload.PackageName, payload.SpecPath);
-            if (finding is null) throw new HttpError(404, "Finding not found");
-            var record = Repo.CreateAssignment(conn, payload.CveId.ToUpperInvariant(), payload.PackageName, target, payload.Notes, assignee);
-            return Ok(new Row
+            return Sql.Transaction(conn, tx =>
             {
-                ["assignment"] = record,
-                ["workflow"] = "VULNEX -> Patch Automation queue -> AI Patch/Backport Agent -> Security Review Agent -> PR Agent -> GitHub Pull Request",
-                ["target_repo"] = target,
+                var finding = Repo.LockFinding(conn, tx, payload.CveId.ToUpperInvariant(), payload.PackageName, payload.SpecPath);
+                if (finding is null) throw new HttpError(404, "Finding not found");
+                var record = Repo.CreateAssignment(conn, payload.CveId.ToUpperInvariant(), payload.PackageName, target, payload.Notes, assignee, tx);
+                return Ok(new Row
+                {
+                    ["assignment"] = record,
+                    ["workflow"] = "VULNEX -> Patch Automation queue -> AI Patch/Backport Agent -> Security Review Agent -> PR Agent -> GitHub Pull Request",
+                    ["target_repo"] = target,
+                });
             });
         });
 
@@ -806,9 +828,13 @@ public static class Endpoints
             auth.RequireAdmin(req);
             if (status is null) throw new HttpError(422, "status is required.");
             using var conn = db.Open();
-            var record = Repo.UpdateAssignment(conn, assignment_id, status);
-            if (record is null) throw new HttpError(404, "Assignment not found");
-            return Ok(new Row { ["assignment"] = record });
+            return Sql.Transaction(conn, tx =>
+            {
+                if (Repo.LockAssignment(conn, assignment_id, tx) is null) throw new HttpError(404, "Assignment not found");
+                var record = Repo.UpdateAssignment(conn, assignment_id, status, tx);
+                if (record is null) throw new HttpError(404, "Assignment not found");
+                return Ok(new Row { ["assignment"] = record });
+            });
         });
 
         app.MapPost("/api/assignments/{assignment_id:long}/comments", async (HttpRequest req, IDbFactory db, AuthService auth, long assignment_id) =>
@@ -818,9 +844,13 @@ public static class Endpoints
             var body = Trimmed(payload.Body);
             if (body.Length == 0) throw new HttpError(400, "Comment body is required");
             using var conn = db.Open();
-            if (Repo.GetAssignment(conn, assignment_id) is null) throw new HttpError(404, "Assignment not found");
-            var author = Trimmed(string.IsNullOrEmpty(payload.Author) ? Cfg.AdminIdentity : payload.Author);
-            return Ok(new Row { ["comment"] = Repo.AddComment(conn, assignment_id, body, author) });
+            return Sql.Transaction(conn, tx =>
+            {
+                if (Repo.LockAssignment(conn, assignment_id, tx) is null) throw new HttpError(404, "Assignment not found");
+                var author = Trimmed(string.IsNullOrEmpty(payload.Author) ? Cfg.AdminIdentity : payload.Author);
+                var comment = Repo.AddComment(conn, assignment_id, body, author, tx);
+                return Ok(new Row { ["comment"] = comment });
+            });
         });
 
         // ---- scan control ----
