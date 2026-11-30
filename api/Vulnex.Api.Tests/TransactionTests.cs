@@ -22,15 +22,24 @@ public class TransactionTests
 
     readonly ApiFactory _f;
     readonly HttpClient _c;
-    readonly string _admin;
-    readonly string _dev;
-    readonly string _other;
+    string _admin = "";
+    string _dev = "";
+    string _other = "";
+    // Someone on the assignment list who is not one of the two acting developers.
+    const string Previous = "dev1.vulnex@gmail.com";
+    const string Handover = "dev2.vulnex@gmail.com";
 
     public TransactionTests(ApiFactory factory)
     {
         _f = factory;
-        _f.ResetTriage();
         _c = _f.CreateClient();
+        Reset();
+    }
+
+    // ResetTriage also forgets every session, so sign in again afterwards.
+    void Reset()
+    {
+        _f.ResetTriage();
         _admin = _f.AdminToken();
         _dev = _f.Token(Who.Dev, Cfg.RoleDeveloper);
         _other = _f.Token(Who.Other, Cfg.RoleDeveloper);
@@ -120,7 +129,7 @@ public class TransactionTests
     [Fact]
     public async Task Reclaim_commits_triage_owner_assignment_and_comment_together()
     {
-        await AssignTo(Who.Other);
+        await AssignTo(Previous);
         var done = await Post("/api/triage/claim", null, _dev);
         Assert.Equal(200, done.Code);
         Assert.Equal(Who.Dev, TriageOwner());
@@ -131,12 +140,12 @@ public class TransactionTests
     [Fact]
     public async Task Release_commits_triage_owner_assignment_and_comment_together()
     {
+        await AssignTo(""); // an assignment row with no assignee, so the claim sets both owner and assignee
         await Post("/api/triage/claim", null, _dev);
-        await AssignTo(Who.Dev); // claimed first, so triage and assignment both start as Dev
-        var done = await Post("/api/triage/release", new { assign_to = Who.Other }, _dev);
+        var done = await Post("/api/triage/release", new { assign_to = Handover }, _dev);
         Assert.Equal(200, done.Code);
-        Assert.Equal(Who.Other, TriageOwner());
-        Assert.Equal(Who.Other, Assignee());
+        Assert.Equal(Handover, TriageOwner());
+        Assert.Equal(Handover, Assignee());
         Assert.Equal(new[] { "release" }, CommentKinds());
     }
 
@@ -156,14 +165,14 @@ public class TransactionTests
     [Fact]
     public async Task Reclaim_rolls_back_the_owner_and_assignment_when_the_audit_comment_cannot_be_written()
     {
-        await AssignTo(Who.Other);
+        await AssignTo(Previous);
         using (FailCommentInsert("reclaim"))
         {
             var failed = await Post("/api/triage/claim", null, _dev);
             Assert.Equal(500, failed.Code);
         }
         Assert.Equal("", TriageOwner());          // the triage write came first and must be undone
-        Assert.Equal(Who.Other, Assignee());      // the assignment write came second and must be undone
+        Assert.Equal(Previous, Assignee());       // the assignment write came second and must be undone
         Assert.Empty(CommentKinds());
         // nothing is left half-done, so the same request works once the fault is gone
         Assert.Equal(200, (await Post("/api/triage/claim", null, _dev)).Code);
@@ -174,24 +183,24 @@ public class TransactionTests
     [Fact]
     public async Task Reclaim_rolls_back_the_triage_owner_when_the_assignment_update_fails()
     {
-        await AssignTo(Who.Other);
+        await AssignTo(Previous);
         using (new Fault(Open, "assignments", "BEFORE UPDATE", "NEW.assignee_email IS DISTINCT FROM OLD.assignee_email"))
         {
             Assert.Equal(500, (await Post("/api/triage/claim", null, _dev)).Code);
         }
         Assert.Equal("", TriageOwner());
-        Assert.Equal(Who.Other, Assignee());
+        Assert.Equal(Previous, Assignee());
         Assert.Empty(CommentKinds());
     }
 
     [Fact]
     public async Task Release_rolls_back_everything_when_the_audit_comment_cannot_be_written()
     {
+        await AssignTo(""); // an assignment row with no assignee, so the claim sets both owner and assignee
         await Post("/api/triage/claim", null, _dev);
-        await AssignTo(Who.Dev); // claimed first, so triage and assignment both start as Dev
         using (FailCommentInsert("release"))
         {
-            Assert.Equal(500, (await Post("/api/triage/release", new { assign_to = Who.Other }, _dev)).Code);
+            Assert.Equal(500, (await Post("/api/triage/release", new { assign_to = Handover }, _dev)).Code);
         }
         Assert.Equal(Who.Dev, TriageOwner());
         Assert.Equal(Who.Dev, Assignee());
@@ -264,7 +273,7 @@ public class TransactionTests
     {
         for (var round = 0; round < 15; round++)
         {
-            _f.ResetTriage();
+            Reset();
             await AssignTo("");
             var replies = await Task.WhenAll(Post("/api/triage/claim", null, _dev), Post("/api/triage/claim", null, _other));
             Assert.All(replies, r => Assert.Equal(200, r.Code));
@@ -280,9 +289,9 @@ public class TransactionTests
     {
         for (var round = 0; round < 15; round++)
         {
-            _f.ResetTriage();
+            Reset();
+            await AssignTo("");
             await Post("/api/triage/claim", null, _dev);
-            await AssignTo(Who.Dev); // claimed first, so triage and assignment both start as Dev
             var replies = await Task.WhenAll(
                 Post("/api/triage/release", new { assign_to = "n/a", reason = "first" }, _dev),
                 Post("/api/triage/release", new { assign_to = "n/a", reason = "second" }, _dev));
@@ -298,9 +307,9 @@ public class TransactionTests
     {
         for (var round = 0; round < 15; round++)
         {
-            _f.ResetTriage();
+            Reset();
+            await AssignTo("");
             await Post("/api/triage/claim", null, _dev);
-            await AssignTo(Who.Dev); // claimed first, so triage and assignment both start as Dev
             var claimTask = Post("/api/triage/claim", null, _other);
             var releaseTask = Post("/api/triage/release", new { assign_to = "n/a", reason = "stepping away" }, _dev);
             var claim = await claimTask;
@@ -321,7 +330,7 @@ public class TransactionTests
     {
         for (var round = 0; round < 10; round++)
         {
-            _f.ResetTriage();
+            Reset();
             var id = (await Post("/api/triage/dispute", new { reason = "Backported already" }, _dev)).At("dispute.id")!.GetValue<long>();
             var approveTask = _c.Post($"/api/disputes/{id}/approve", new { }, _admin);
             var rejectTask = _c.Post($"/api/disputes/{id}/reject", new { }, _admin);
@@ -340,7 +349,7 @@ public class TransactionTests
     {
         for (var round = 0; round < 10; round++)
         {
-            _f.ResetTriage();
+            Reset();
             var replies = await Task.WhenAll(
                 Post("/api/triage/dispute", new { reason = "one" }, _dev),
                 Post("/api/triage/dispute", new { reason = "two" }, _other));
