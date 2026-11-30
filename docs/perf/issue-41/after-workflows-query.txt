@@ -1,0 +1,61 @@
+-- PostgreSQL 16.15, 1,000,000 findings (scripts/perf/seed_findings_bench.sql), max_parallel_workers_per_gather=0, work_mem=4MB, shared_buffers=128MB
+-- AFTER: ListHeldFindings for the Workflows page (held by anyone, warm).
+
+SET
+=== OPTIMIZED: Workflows page query (held by anyone)
+                                                                                                                                                                                                                                                                                                                                                                                                                                       QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=2433.73..2433.83 rows=39 width=809) (actual time=361.601..384.169 rows=16689 loops=1)
+   Sort Key: (min(CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END) OVER (?)), (max(CASE WHEN (CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END = 0) THEN COALESCE(f.first_seen, ''::text) ELSE ''::text END) OVER (?)) DESC, (min(CASE COALESCE(rs.severity, f.severity) WHEN 'critical'::text THEN 0 WHEN 'high'::text THEN 1 WHEN 'medium'::text THEN 2 WHEN 'low'::text THEN 3 WHEN 'none'::text THEN 4 ELSE 5 END) OVER (?)), f.cve_id, (CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END), (COALESCE(f.first_seen, ''::text)) DESC, f.confidence DESC, f.package_name
+   Sort Method: external merge  Disk: 11656kB
+   Buffers: shared hit=140234 read=25816, temp read=5613 written=5620
+   ->  Nested Loop Left Join  (cost=1838.07..2432.70 rows=39 width=809) (actual time=151.793..238.025 rows=16689 loops=1)
+         Filter: ((COALESCE(a.assignee_email, ''::text) <> ''::text) OR (COALESCE(t.owner, ''::text) <> ''::text))
+         Rows Removed by Filter: 7811
+         Buffers: shared hit=140225 read=25816, temp read=4156 written=4160
+         ->  Nested Loop Left Join  (cost=1837.78..2151.83 rows=39 width=789) (actual time=151.782..207.946 rows=24500 loops=1)
+               Buffers: shared hit=78725 read=25816, temp read=4156 written=4160
+               ->  WindowAgg  (cost=1837.50..1839.74 rows=39 width=773) (actual time=151.758..174.013 rows=24500 loops=1)
+                     Buffers: shared hit=17726 read=25815, temp read=4156 written=4160
+                     InitPlan 1 (returns $0)
+                       ->  HashAggregate  (cost=1302.79..1626.16 rows=32338 width=32) (actual time=8.073..8.622 rows=6125 loops=1)
+                             Group Key: assignments.cve_id
+                             Batches: 1  Memory Usage: 1809kB
+                             Buffers: shared hit=653 read=1
+                             ->  Append  (cost=0.00..1221.94 rows=32338 width=32) (actual time=0.006..5.449 rows=16689 loops=1)
+                                   Buffers: shared hit=653 read=1
+                                   ->  Seq Scan on assignments  (cost=0.00..401.25 rows=12438 width=16) (actual time=0.006..1.741 rows=4689 loops=1)
+                                         Filter: (COALESCE(assignee_email, ''::text) <> ''::text)
+                                         Rows Removed by Filter: 7811
+                                         Buffers: shared hit=245
+                                   ->  Seq Scan on finding_triage  (cost=0.00..659.00 rows=19900 width=16) (actual time=0.005..2.754 rows=12000 loops=1)
+                                         Filter: (COALESCE(owner, ''::text) <> ''::text)
+                                         Rows Removed by Filter: 8000
+                                         Buffers: shared hit=408 read=1
+                     ->  Sort  (cost=211.33..211.43 rows=39 width=733) (actual time=151.731..157.568 rows=24500 loops=1)
+                           Sort Key: f.cve_id
+                           Sort Method: external merge  Disk: 16584kB
+                           Buffers: shared hit=17726 read=25815, temp read=4156 written=4160
+                           ->  Hash Right Join  (cost=192.54..210.30 rows=39 width=733) (actual time=117.206..129.177 rows=24500 loops=1)
+                                 Hash Cond: (rs.cve_id = f.cve_id)
+                                 Buffers: shared hit=17726 read=25815, temp read=2083 written=2083
+                                 ->  Seq Scan on cve_rescores rs  (cost=0.00..14.00 rows=500 width=75) (actual time=0.007..0.055 rows=500 loops=1)
+                                       Buffers: shared read=9
+                                 ->  Hash  (cost=192.05..192.05 rows=39 width=674) (actual time=117.037..117.038 rows=24500 loops=1)
+                                       Buckets: 16384 (originally 1024)  Batches: 4 (originally 1)  Memory Usage: 8065kB
+                                       Buffers: shared hit=17726 read=25806, temp written=1576
+                                       ->  Index Scan using idx_findings_cve on findings f  (cost=0.42..192.05 rows=39 width=674) (actual time=11.954..101.778 rows=24500 loops=1)
+                                             Index Cond: (cve_id = ANY ($0))
+                                             Buffers: shared hit=17726 read=25806
+               ->  Index Scan using idx_triage_key on finding_triage t  (cost=0.29..8.00 rows=1 width=63) (actual time=0.001..0.001 rows=0 loops=24500)
+                     Index Cond: ((cve_id = f.cve_id) AND (branch = COALESCE(f.branch, ''::text)) AND (spec_path = COALESCE(f.spec_path, ''::text)))
+                     Buffers: shared hit=60999 read=1
+         ->  Index Scan using assignments_cve_id_package_name_key on assignments a  (cost=0.29..7.18 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=24500)
+               Index Cond: ((cve_id = f.cve_id) AND (package_name = f.package_name))
+               Buffers: shared hit=61500
+ Planning:
+   Buffers: shared hit=422 read=39
+ Planning Time: 1.389 ms
+ Execution Time: 390.106 ms
+(52 rows)
+
