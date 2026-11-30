@@ -301,17 +301,18 @@ public class TransactionTests
             _f.ResetTriage();
             await Post("/api/triage/claim", null, _dev);
             await AssignTo(Who.Dev); // claimed first, so triage and assignment both start as Dev
-            var claim = Post("/api/triage/claim", null, _other);
-            var release = Post("/api/triage/release", new { assign_to = "n/a", reason = "stepping away" }, _dev);
-            await Task.WhenAll(claim, release);
-            Assert.Equal(200, claim.Result.Code);
+            var claimTask = Post("/api/triage/claim", null, _other);
+            var releaseTask = Post("/api/triage/release", new { assign_to = "n/a", reason = "stepping away" }, _dev);
+            var claim = await claimTask;
+            var release = await releaseTask;
+            Assert.Equal(200, claim.Code);
             // release first: the claim then takes a free package. claim first: the release finds Dev no longer holds it.
-            Assert.Contains(release.Result.Code, new[] { 200, 409 });
+            Assert.Contains(release.Code, new[] { 200, 409 });
             Assert.Equal(Who.Other, TriageOwner());
             Assert.Equal(Who.Other, Assignee());
             var kinds = CommentKinds();
-            Assert.Equal(release.Result.Code == 200 ? 1 : 0, kinds.Count(k => k == "release"));
-            Assert.Equal(release.Result.Code == 200 ? 0 : 1, kinds.Count(k => k == "reclaim"));
+            Assert.Equal(release.Code == 200 ? 1 : 0, kinds.Count(k => k == "release"));
+            Assert.Equal(release.Code == 200 ? 0 : 1, kinds.Count(k => k == "reclaim"));
         }
     }
 
@@ -322,11 +323,12 @@ public class TransactionTests
         {
             _f.ResetTriage();
             var id = (await Post("/api/triage/dispute", new { reason = "Backported already" }, _dev)).At("dispute.id")!.GetValue<long>();
-            var approve = _c.Post($"/api/disputes/{id}/approve", new { }, _admin);
-            var reject = _c.Post($"/api/disputes/{id}/reject", new { }, _admin);
-            await Task.WhenAll(approve, reject);
-            Assert.Equal(new[] { 200, 409 }, new[] { approve.Result.Code, reject.Result.Code }.OrderBy(x => x).ToArray());
-            var approved = approve.Result.Code == 200;
+            var approveTask = _c.Post($"/api/disputes/{id}/approve", new { }, _admin);
+            var rejectTask = _c.Post($"/api/disputes/{id}/reject", new { }, _admin);
+            var approve = await approveTask;
+            var reject = await rejectTask;
+            Assert.Equal(new[] { 200, 409 }, new[] { approve.Code, reject.Code }.OrderBy(x => x).ToArray());
+            var approved = approve.Code == 200;
             Assert.Equal(approved ? "approved" : "rejected", DisputeStatus(id));
             Assert.Equal(approved ? new[] { "dispute" } : Array.Empty<string>(), CommentKinds());
             if (approved) Assert.Equal("disputed", TriageStatus());
