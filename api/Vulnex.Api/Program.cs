@@ -65,6 +65,13 @@ app.Use(async (ctx, next) =>
     {
         await WriteDetail(ctx, 503, $"Database unavailable. {e.Message}");
     }
+    // PostgreSQL gave up on a write that raced with another one (serialization failure, deadlock, or a
+    // duplicate row created a moment earlier). That is a state conflict the caller can retry, not a server fault.
+    catch (DbException e) when (e.SqlState is "40001" or "40P01" or "23505")
+    {
+        app.Logger.LogWarning(e, "Conflicting update on {Path} (SQLSTATE {State})", ctx.Request.Path, e.SqlState);
+        await WriteDetail(ctx, 409, "Someone else changed this at the same time. Reload and try again.");
+    }
     catch (Exception e) when (!ctx.Response.HasStarted)
     {
         app.Logger.LogError(e, "Unhandled error on {Path}", ctx.Request.Path);

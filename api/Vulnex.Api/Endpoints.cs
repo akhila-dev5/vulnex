@@ -149,6 +149,14 @@ public static class Endpoints
         }
     }
 
+    // Every workflow that changes who holds a package or how a dispute on it ends first takes this lock (inside
+    // its transaction), then touches rows. One lock per workflow and the same order everywhere, so they queue up
+    // instead of deadlocking, and the check each one makes (who holds it, is a dispute pending) is still true
+    // when it writes. Keyed by CVE and package because that is what an assignment belongs to.
+    static void LockPackage(DbConnection conn, string cveId, string package) =>
+        Sql.LockXact(conn, $"triage:{cveId}|{package}");
+
+    // Call inside Sql.Begin(...): the comment, the triage change and the dispute status commit together or not at all.
     static Row ApplyApprovedDispute(DbConnection conn, Row dispute)
     {
         var comment = Repo.AddFindingComment(conn, dispute.Str("cve_id"), dispute.Str("branch"), dispute.Str("spec_path"),
@@ -477,14 +485,17 @@ public static class Endpoints
             var cveId = payload.CveId.ToUpperInvariant();
             var requester = auth.ActorIdentity(req, role);
             using var conn = db.Open();
+            using var tx = Sql.Begin(conn);
             var finding = Repo.GetFindingAt(conn, cveId, payload.Branch, payload.SpecPath);
             if (finding is null) throw new HttpError(404, "Finding not found");
+            LockPackage(conn, cveId, finding.Str("package_name"));
             if (Repo.PendingDispute(conn, cveId, payload.Branch, payload.SpecPath) is not null)
                 throw new HttpError(409, "A dispute for this package is already waiting for approval.");
             var auto = Roles.Has(role, "approve_dispute");
             var dispute = Repo.CreateDispute(conn, finding, reason, requester, payload.NeverApplicable ? "" : version,
                 payload.NeverApplicable, auto ? "approved" : "pending");
             var applied = auto ? ApplyApprovedDispute(conn, dispute) : new Row();
+            tx.Commit();
             return Ok(Merge(new Row { ["dispute"] = dispute, ["approved"] = auto }, applied));
         });
 
@@ -506,10 +517,14 @@ public static class Endpoints
             var payload = await OptionalBody<DisputeDecision>(req) ?? new DisputeDecision();
             var decider = auth.ActorIdentity(req, role);
             using var conn = db.Open();
-            if (Repo.GetDispute(conn, dispute_id) is null) throw new HttpError(404, "Dispute not found");
+            using var tx = Sql.Begin(conn);
+            var existing = Repo.GetDispute(conn, dispute_id) ?? throw new HttpError(404, "Dispute not found");
+            LockPackage(conn, existing.Str("cve_id"), existing.Str("package_name"));
+            // Conditional update (only while still pending): whoever decides second gets the 409.
             var dispute = Repo.DecideDispute(conn, dispute_id, status, decider, Trimmed(payload.Note));
             if (dispute is null) throw new HttpError(409, "This dispute has already been decided.");
             var applied = status == "approved" ? ApplyApprovedDispute(conn, dispute) : new Row();
+            tx.Commit();
             return Ok(Merge(new Row { ["dispute"] = dispute }, applied));
         }
 
@@ -569,12 +584,15 @@ public static class Endpoints
 
         // Who holds a package: the administrator's assignment if there is one, otherwise whoever claimed it
         // (the same rule Workflows and the CVE pages use). Returns the package name too.
+        // Call inside Sql.Begin(...). It takes the package lock and locks the assignment row, so the answer
+        // is still true when the caller writes.
         static (string Package, string Holder) HeldBy(DbConnection conn, string cveId, string branch, string specPath)
         {
             var finding = Repo.GetFindingAt(conn, cveId, branch, specPath)
                           ?? throw new HttpError(404, "Finding not found");
             var package = finding.Str("package_name");
-            var assigned = Trimmed(Sql.One(conn, "SELECT assignee_email FROM assignments WHERE cve_id = @c AND package_name = @p",
+            LockPackage(conn, cveId, package);
+            var assigned = Trimmed(Sql.One(conn, "SELECT assignee_email FROM assignments WHERE cve_id = @c AND package_name = @p FOR UPDATE",
                 ("c", cveId), ("p", package))?.Str("assignee_email")).ToLowerInvariant();
             var claimed = Trimmed(Repo.GetTriage(conn, cveId, branch, specPath)?.Str("owner")).ToLowerInvariant();
             return (package, assigned.Length > 0 ? assigned : claimed);
@@ -588,6 +606,7 @@ public static class Endpoints
             var payload = await Body<FindingRef>(req);
             var cveId = payload.CveId.ToUpperInvariant();
             using var conn = db.Open();
+            using var tx = Sql.Begin(conn);
             var (package, holder) = HeldBy(conn, cveId, payload.Branch, payload.SpecPath);
             if (holder == me)
                 return Ok(new Row { ["triage"] = Repo.GetTriage(conn, cveId, payload.Branch, payload.SpecPath) ?? new Row(), ["previous_owner"] = holder });
@@ -596,6 +615,7 @@ public static class Endpoints
             // Taking a package from someone leaves a record, so the previous holder can see what happened.
             if (holder.Length > 0)
                 Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, $"Reclaimed by {me} from {holder}.", me, "reclaim");
+            tx.Commit();
             return Ok(new Row { ["triage"] = record, ["previous_owner"] = holder });
         });
 
@@ -615,6 +635,7 @@ public static class Endpoints
             if (!nobody && !Roles.AssignableEmails.Contains(target))
                 throw new HttpError(400, "Choose a developer from the list.");
             using var conn = db.Open();
+            using var tx = Sql.Begin(conn);
             var (package, holder) = HeldBy(conn, cveId, payload.Branch, payload.SpecPath);
             if (holder.Length == 0) throw new HttpError(409, "Nobody holds this package, so there is nothing to release.");
             if (holder != me && role != Cfg.RoleAdmin)
@@ -627,6 +648,7 @@ public static class Endpoints
                 ? $"Released by {me} with no owner (N/A). Reason: {reason}"
                 : $"Released by {me} to {target}." + (reason.Length > 0 ? $" Note: {reason}" : "");
             var comment = Repo.AddFindingComment(conn, cveId, payload.Branch, payload.SpecPath, note, me, "release");
+            tx.Commit();
             return Ok(new Row { ["triage"] = record, ["owner"] = newOwner, ["comment"] = comment });
         });
 
@@ -693,6 +715,10 @@ public static class Endpoints
             Row record;
             using (var conn = db.Open())
             {
+                // Check-then-insert must not interleave: a second request for the same package waits here,
+                // then sees the first one as busy and gets the 409.
+                using var tx = Sql.Begin(conn);
+                Sql.LockXact(conn, $"automation:{key.Item1}|{key.Item2}|{key.Item3}");
                 var group = AutomationPackages(conn).FirstOrDefault(g => (g.Str("package_name"), g.Str("branch"), g.Str("spec_path")) == key);
                 if (group is not null && group.Get("busy") is true)
                     throw new HttpError(409, "A request for this package is already queued or running.");
@@ -700,6 +726,7 @@ public static class Endpoints
                 if (group is null || !wanted.All(allowed.Contains))
                     throw new HttpError(400, "Those CVEs are not ready for automation on this package");
                 record = Repo.CreateAutomationRequest(conn, key.Item1, key.Item2, key.Item3, wanted, mode, number, me);
+                tx.Commit();
             }
             cache.Clear();
             await DispatchRunnerAsync(http);
@@ -710,6 +737,9 @@ public static class Endpoints
         {
             auth.RequireAutomation(req);
             using var conn = db.Open();
+            // Claiming a job and failing it when nothing is ready any more are one change: a request is never
+            // left "running" with no worker holding it.
+            using var tx = Sql.Begin(conn);
             var claimed = Repo.ClaimAutomationRequest(conn);
             if (claimed is null) return Ok(new Row { ["job"] = null });
             var key = (claimed.Str("package_name"), claimed.Str("branch"), claimed.Str("spec_path"));
@@ -719,8 +749,10 @@ public static class Endpoints
             if (items.Count == 0)
             {
                 Repo.FinishAutomationRequest(conn, claimed.Long("id"), "failed", "None of the CVEs are ready any more.", "", "", "");
+                tx.Commit();
                 return Ok(new Row { ["job"] = null });
             }
+            tx.Commit();
             return Ok(new Row
             {
                 ["job"] = new Row
@@ -818,9 +850,13 @@ public static class Endpoints
             var body = Trimmed(payload.Body);
             if (body.Length == 0) throw new HttpError(400, "Comment body is required");
             using var conn = db.Open();
+            using var tx = Sql.Begin(conn);
             if (Repo.GetAssignment(conn, assignment_id) is null) throw new HttpError(404, "Assignment not found");
             var author = Trimmed(string.IsNullOrEmpty(payload.Author) ? Cfg.AdminIdentity : payload.Author);
-            return Ok(new Row { ["comment"] = Repo.AddComment(conn, assignment_id, body, author) });
+            // the comment and the assignment's updated_at move together
+            var comment = Repo.AddComment(conn, assignment_id, body, author);
+            tx.Commit();
+            return Ok(new Row { ["comment"] = comment });
         });
 
         // ---- scan control ----

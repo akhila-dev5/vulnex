@@ -41,6 +41,8 @@ what runs on `dev` is only the .NET API. Its behaviour is pinned by tests in `ap
 
 * `GoldenTests`: every read endpoint must answer exactly the JSON recorded from the original Python API
   (`golden/*.json`, 40 endpoints, recorded by `scripts/api_snapshots.py record` before the deletion).
+* `TransactionTests`: claim, release and dispute decisions commit atomically, roll back after a failure injected
+  by a temporary database trigger, and stay consistent when two people act at once.
 * `WorkflowTests` and `AutomationTests`: who may do what, claims, disputes, rescoring, the Automation
   section and the worker's job endpoints (ported from the Python tests).
 * `CoreTests`: sessions, roles, tracker links, patch availability.

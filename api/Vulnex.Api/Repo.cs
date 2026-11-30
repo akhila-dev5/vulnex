@@ -430,9 +430,11 @@ public static class Repo
         branch ??= ""; specPath ??= "";
         var updates = fields.Where(f => TriageFields.Contains(f.Field)).ToList();
         var now = Sql.UtcNow();
-        if (GetTriage(c, cveId, branch, specPath) is null)
-            Sql.Exec(c, "INSERT INTO finding_triage (cve_id, branch, spec_path, updated_at) VALUES (@c, @b, @s, @now)",
-                ("c", cveId), ("b", branch), ("s", specPath), ("now", now));
+        // ON CONFLICT, not check-then-insert: two first writers for the same finding must not collide.
+        Sql.Exec(c,
+            "INSERT INTO finding_triage (cve_id, branch, spec_path, updated_at) VALUES (@c, @b, @s, @now) " +
+            "ON CONFLICT (cve_id, branch, spec_path) DO NOTHING",
+            ("c", cveId), ("b", branch), ("s", specPath), ("now", now));
         if (updates.Count > 0)
         {
             var ps = new List<(string, object?)>();
