@@ -92,7 +92,7 @@ jobs:
       - name: Unit tests and golden answers (read endpoints)
         run: dotnet test api/Vulnex.sln -c Release --no-build --filter "Suite!=Workflow"
       - name: Workflow tests (writes, roles, automation)
-        run: dotnet test api/Vulnex.sln -c Release --no-build --filter "Suite=Workflow"
+        run: dotnet test api/Vulnex.sln -c Release --no-build --filter "Suite=Workflow" --logger "console;verbosity=detailed"
 
   docker-image:
     # Builds the image Render deploys and starts it, so a missing file, dependency or
