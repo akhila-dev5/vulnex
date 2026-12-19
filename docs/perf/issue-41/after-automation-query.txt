@@ -1,0 +1,67 @@
+-- PostgreSQL 16.15, 1,000,000 findings (scripts/perf/seed_findings_bench.sql), max_parallel_workers_per_gather=0, work_mem=4MB, shared_buffers=128MB
+-- AFTER: ListHeldFindings for the automation account (warm).
+
+SET
+=== OPTIMIZED: automation query (ListHeldFindings, me = automation account)
+                                                                                                                                                          QUERY PLAN
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=1821.71..1821.71 rows=1 width=809) (actual time=144.214..144.353 rows=2563 loops=1)
+   Sort Key: f.cve_rank, f.cve_new DESC, f.cve_sev, f.cve_id, (CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END), (COALESCE(f.first_seen, ''::text)) DESC, f.confidence DESC, f.package_name
+   Sort Method: quicksort  Memory: 1976kB
+   Buffers: shared hit=45887 read=11989, temp read=875 written=876
+   ->  Nested Loop Left Join  (cost=1624.25..1821.70 rows=1 width=809) (actual time=87.261..128.137 rows=2563 loops=1)
+         Filter: ((strpos(lower(COALESCE(a.assignee_email, ''::text)), 'vulnexsecurityautomation@gmail.com'::text) > 0) OR (strpos(lower(COALESCE(t.owner, ''::text)), 'vulnexsecurityautomation@gmail.com'::text) > 0))
+         Rows Removed by Filter: 4689
+         Buffers: shared hit=45878 read=11989, temp read=875 written=876
+         ->  Nested Loop Left Join  (cost=1623.96..1814.05 rows=1 width=789) (actual time=87.230..114.093 rows=7252 loops=1)
+               Filter: ((COALESCE(t.github_pr_number, ''::text) !~ '\S'::text) AND ((COALESCE(t.final_verdict, ''::text) = 'Patch Available'::text) OR ((COALESCE(t.final_verdict, ''::text) = ''::text) AND ((COALESCE(f.upstream_fix, ''::text) <> ''::text) OR (COALESCE(f.refs, ''::text) <> ALL ('{"",[]}'::text[]))))))
+               Rows Removed by Filter: 1000
+               Buffers: shared hit=25430 read=11681, temp read=875 written=876
+               ->  Subquery Scan on f  (cost=1623.68..1626.41 rows=23 width=773) (actual time=87.161..98.198 rows=8252 loops=1)
+                     Filter: (f.status = 'affected'::text)
+                     Rows Removed by Filter: 2000
+                     Buffers: shared hit=7584 read=11023, temp read=875 written=876
+                     ->  WindowAgg  (cost=1623.68..1625.92 rows=39 width=773) (actual time=87.159..97.205 rows=10252 loops=1)
+                           Buffers: shared hit=7584 read=11023, temp read=875 written=876
+                           InitPlan 1 (returns $0)
+                             ->  HashAggregate  (cost=1304.01..1412.35 rows=10834 width=32) (actual time=14.037..14.260 rows=2563 loops=1)
+                                   Group Key: assignments.cve_id
+                                   Batches: 1  Memory Usage: 529kB
+                                   Buffers: shared hit=654
+                                   ->  Append  (cost=0.00..1276.92 rows=10834 width=32) (actual time=0.059..11.088 rows=5563 loops=1)
+                                         Buffers: shared hit=654
+                                         ->  Seq Scan on assignments  (cost=0.00..463.75 rows=4167 width=16) (actual time=0.058..4.724 rows=1563 loops=1)
+                                               Filter: (strpos(lower(COALESCE(assignee_email, ''::text)), 'vulnexsecurityautomation@gmail.com'::text) > 0)
+                                               Rows Removed by Filter: 10937
+                                               Buffers: shared hit=245
+                                         ->  Seq Scan on finding_triage  (cost=0.00..759.00 rows=6667 width=16) (actual time=0.015..6.024 rows=4000 loops=1)
+                                               Filter: (strpos(lower(COALESCE(owner, ''::text)), 'vulnexsecurityautomation@gmail.com'::text) > 0)
+                                               Rows Removed by Filter: 16000
+                                               Buffers: shared hit=409
+                           ->  Sort  (cost=211.33..211.43 rows=39 width=733) (actual time=87.136..88.929 rows=10252 loops=1)
+                                 Sort Key: f_1.cve_id
+                                 Sort Method: external merge  Disk: 7000kB
+                                 Buffers: shared hit=7584 read=11023, temp read=875 written=876
+                                 ->  Hash Right Join  (cost=192.54..210.30 rows=39 width=733) (actual time=69.367..73.329 rows=10252 loops=1)
+                                       Hash Cond: (rs.cve_id = f_1.cve_id)
+                                       Buffers: shared hit=7584 read=11023
+                                       ->  Seq Scan on cve_rescores rs  (cost=0.00..14.00 rows=500 width=75) (actual time=0.009..0.056 rows=500 loops=1)
+                                             Buffers: shared read=9
+                                       ->  Hash  (cost=192.05..192.05 rows=39 width=674) (actual time=69.258..69.259 rows=10252 loops=1)
+                                             Buckets: 16384 (originally 1024)  Batches: 1 (originally 1)  Memory Usage: 7332kB
+                                             Buffers: shared hit=7584 read=11014
+                                             ->  Index Scan using idx_findings_cve on findings f_1  (cost=0.42..192.05 rows=39 width=674) (actual time=15.436..62.976 rows=10252 loops=1)
+                                                   Index Cond: (cve_id = ANY ($0))
+                                                   Buffers: shared hit=7584 read=11014
+               ->  Index Scan using idx_triage_key on finding_triage t  (cost=0.29..8.14 rows=1 width=73) (actual time=0.001..0.001 rows=0 loops=8252)
+                     Index Cond: ((cve_id = f.cve_id) AND (branch = COALESCE(f.branch, ''::text)) AND (spec_path = COALESCE(f.spec_path, ''::text)))
+                     Buffers: shared hit=17846 read=658
+         ->  Index Scan using assignments_cve_id_package_name_key on assignments a  (cost=0.29..7.61 rows=1 width=34) (actual time=0.001..0.001 rows=1 loops=7252)
+               Index Cond: ((cve_id = f.cve_id) AND (package_name = f.package_name))
+               Buffers: shared hit=20448 read=308
+ Planning:
+   Buffers: shared hit=421 read=49
+ Planning Time: 1.950 ms
+ Execution Time: 145.930 ms
+(58 rows)
+

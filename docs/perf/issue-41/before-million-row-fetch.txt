@@ -1,0 +1,101 @@
+-- PostgreSQL 16.15, 1,000,000 findings (scripts/perf/seed_findings_bench.sql), max_parallel_workers_per_gather=0, work_mem=4MB, shared_buffers=128MB
+-- BEFORE: the findings fetch AutomationPackages() and /api/workflows ran (ListFindings, empty filter, limit 1,000,000), then the decoration index reads. Third warm run.
+
+Timing is off.
+SET
+=== BASELINE 1: ListFindings(empty filter, 1,000,000, 0) -- the AutomationPackages fetch
+                                                                                                                                                                                                                                                                                                                                                                                                                                          QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=1251602.78..1254102.78 rows=1000000 width=809) (actual time=12569.053..13487.156 rows=1000000 loops=1)
+   Buffers: shared hit=910007 read=91930, temp read=257645 written=257904
+   ->  Sort  (cost=1251602.78..1254102.78 rows=1000000 width=809) (actual time=12026.851..12877.921 rows=1000000 loops=1)
+         Sort Key: (min(CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END) OVER (?)), (max(CASE WHEN (CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END = 0) THEN COALESCE(f.first_seen, ''::text) ELSE ''::text END) OVER (?)) DESC, (min(CASE COALESCE(rs.severity, f.severity) WHEN 'critical'::text THEN 0 WHEN 'high'::text THEN 1 WHEN 'medium'::text THEN 2 WHEN 'low'::text THEN 3 WHEN 'none'::text THEN 4 ELSE 5 END) OVER (?)), f.cve_id, (CASE f.status WHEN 'affected'::text THEN 0 WHEN 'unconfirmed'::text THEN 1 WHEN 'patched'::text THEN 2 WHEN 'false_positive'::text THEN 3 ELSE 4 END), (COALESCE(f.first_seen, ''::text)) DESC, f.confidence DESC, f.package_name
+         Sort Method: external merge  Disk: 687080kB
+         Buffers: shared hit=910007 read=91930, temp read=257645 written=257904
+         ->  WindowAgg  (cost=0.70..434164.94 rows=1000000 width=809) (actual time=0.098..1853.690 rows=1000000 loops=1)
+               Buffers: shared hit=910001 read=91930
+               ->  Merge Left Join  (cost=0.70..369164.94 rows=1000000 width=733) (actual time=0.051..813.870 rows=1000000 loops=1)
+                     Merge Cond: (f.cve_id = rs.cve_id)
+                     Buffers: shared hit=910001 read=91930
+                     ->  Index Scan using idx_findings_cve on findings f  (cost=0.42..366608.43 rows=1000000 width=674) (actual time=0.031..566.314 rows=1000000 loops=1)
+                           Buffers: shared hit=909998 read=91921
+                     ->  Index Scan using cve_rescores_pkey on cve_rescores rs  (cost=0.27..35.77 rows=500 width=75) (actual time=0.008..0.421 rows=500 loops=1)
+                           Buffers: shared hit=3 read=9
+ Planning:
+   Buffers: shared hit=302 read=43
+ Planning Time: 1.416 ms
+ JIT:
+   Functions: 18
+   Options: Inlining true, Optimization true, Expressions true, Deforming true
+   Timing: Generation 1.754 ms, Inlining 63.907 ms, Optimization 305.266 ms, Emission 173.024 ms, Total 543.951 ms
+ Execution Time: 13725.125 ms
+(23 rows)
+
+=== BASELINE 2: decoration indexes (full table reads)
+                                                      QUERY PLAN
+-----------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=1220.60..1251.85 rows=12500 width=126) (actual time=2.630..3.158 rows=12500 loops=1)
+   Sort Key: created_at DESC
+   Sort Method: quicksort  Memory: 2264kB
+   Buffers: shared read=245
+   ->  Seq Scan on assignments  (cost=0.00..370.00 rows=12500 width=126) (actual time=0.008..1.298 rows=12500 loops=1)
+         Buffers: shared read=245
+ Planning:
+   Buffers: shared hit=47 read=11
+ Planning Time: 0.261 ms
+ Execution Time: 3.540 ms
+(10 rows)
+
+                                                                       QUERY PLAN
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=634.01..640.26 rows=2500 width=58) (actual time=3.287..3.455 rows=2500 loops=1)
+   Sort Key: assignment_comments.id
+   Sort Method: quicksort  Memory: 311kB
+   Buffers: shared hit=4 read=62
+   ->  Hash Join  (cost=85.53..492.91 rows=2500 width=58) (actual time=0.579..2.919 rows=2500 loops=1)
+         Hash Cond: (assignments.id = assignment_comments.assignment_id)
+         Buffers: shared hit=4 read=62
+         ->  Index Only Scan using assignments_pkey on assignments  (cost=0.29..335.79 rows=12500 width=4) (actual time=0.008..1.090 rows=12500 loops=1)
+               Heap Fetches: 0
+               Buffers: shared hit=4 read=33
+         ->  Hash  (cost=54.00..54.00 rows=2500 width=58) (actual time=0.558..0.559 rows=2500 loops=1)
+               Buckets: 4096  Batches: 1  Memory Usage: 252kB
+               Buffers: shared read=29
+               ->  Seq Scan on assignment_comments  (cost=0.00..54.00 rows=2500 width=58) (actual time=0.008..0.239 rows=2500 loops=1)
+                     Buffers: shared read=29
+ Planning:
+   Buffers: shared hit=47 read=21
+ Planning Time: 0.403 ms
+ Execution Time: 3.611 ms
+(19 rows)
+
+                                                     QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------
+ Seq Scan on finding_triage  (cost=0.00..609.00 rows=20000 width=155) (actual time=0.006..2.946 rows=20000 loops=1)
+   Buffers: shared read=409
+ Planning:
+   Buffers: shared hit=98 read=8
+ Planning Time: 0.208 ms
+ Execution Time: 3.783 ms
+(6 rows)
+
+                                                           QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using disputes_pkey on disputes  (cost=0.28..60.27 rows=1000 width=59) (actual time=0.019..0.202 rows=1000 loops=1)
+   Buffers: shared read=26
+ Planning:
+   Buffers: shared hit=57 read=4
+ Planning Time: 0.149 ms
+ Execution Time: 0.243 ms
+(6 rows)
+
+                                                                           QUERY PLAN
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan Backward using automation_requests_pkey on automation_requests  (cost=0.28..108.28 rows=2000 width=193) (actual time=0.016..0.500 rows=2000 loops=1)
+   Buffers: shared hit=6 read=50
+ Planning:
+   Buffers: shared hit=60 read=5
+ Planning Time: 0.129 ms
+ Execution Time: 0.581 ms
+(6 rows)
+

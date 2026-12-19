@@ -254,20 +254,34 @@ public static class Repo
 
         var where = clauses.Count > 0 ? " WHERE " + string.Join(" AND ", clauses) : "";
         var total = Sql.Count(c, $"SELECT COUNT(*) FROM findings f{join}{where}", ps.ToArray());
+        var page = new List<(string, object?)>(ps) { ("lim", limit), ("off", offset) };
+        var rows = Sql.Query(c,
+            $"SELECT f.*, {RescoreAndWindowColumns} FROM findings f{join}{where} ORDER BY {FindingOrder} LIMIT @lim OFFSET @off",
+            page.ToArray());
+        ShapeFindingRows(rows);
+        return (rows, total);
+    }
+
+    // The per-CVE ranking behind the findings order: windows over every finding of the CVE (as filtered).
+    static readonly string RescoreAndWindowColumns = BuildWindowColumns();
+    static readonly string FindingOrder = "cve_rank, cve_new DESC, cve_sev, f.cve_id, " + StatusRank("f.") + ", " +
+        "COALESCE(f.first_seen, '') DESC, f.confidence DESC, f.package_name";
+
+    static string BuildWindowColumns()
+    {
         var rank = StatusRank("f.");
         var sev = "CASE COALESCE(rs.severity, f.severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 " +
                   "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 WHEN 'none' THEN 4 ELSE 5 END";
-        var order = $"cve_rank, cve_new DESC, cve_sev, f.cve_id, {rank}, " +
-                    "COALESCE(f.first_seen, '') DESC, f.confidence DESC, f.package_name";
-        var page = new List<(string, object?)>(ps) { ("lim", limit), ("off", offset) };
-        var rows = Sql.Query(c,
-            "SELECT f.*, rs.severity AS rs_severity, rs.cvss_score AS rs_score, rs.reason AS rs_reason, " +
-            "rs.rescored_by AS rs_by, rs.rescored_at AS rs_at, " +
-            $"MIN({rank}) OVER (PARTITION BY f.cve_id) AS cve_rank, " +
-            $"MIN({sev}) OVER (PARTITION BY f.cve_id) AS cve_sev, " +
-            $"MAX(CASE WHEN {rank} = 0 THEN COALESCE(f.first_seen, '') ELSE '' END) OVER (PARTITION BY f.cve_id) AS cve_new " +
-            $"FROM findings f{join}{where} ORDER BY {order} LIMIT @lim OFFSET @off",
-            page.ToArray());
+        return "rs.severity AS rs_severity, rs.cvss_score AS rs_score, rs.reason AS rs_reason, " +
+               "rs.rescored_by AS rs_by, rs.rescored_at AS rs_at, " +
+               $"MIN({rank}) OVER (PARTITION BY f.cve_id) AS cve_rank, " +
+               $"MIN({sev}) OVER (PARTITION BY f.cve_id) AS cve_sev, " +
+               $"MAX(CASE WHEN {rank} = 0 THEN COALESCE(f.first_seen, '') ELSE '' END) OVER (PARTITION BY f.cve_id) AS cve_new";
+    }
+
+    /// <summary>Drop the ranking columns, parse the JSON-in-text columns and fold in the rescore.</summary>
+    static void ShapeFindingRows(List<Row> rows)
+    {
         foreach (var r in rows)
         {
             r.Remove("cve_rank"); r.Remove("cve_sev"); r.Remove("cve_new");
@@ -281,7 +295,64 @@ public static class Repo
             if (sevO is string { Length: > 0 })
                 ApplyRescore(r, new Row { ["severity"] = sevO, ["cvss_score"] = scoreO, ["reason"] = reason, ["rescored_by"] = by, ["rescored_at"] = at });
         }
-        return (rows, total);
+    }
+
+    /// <summary>
+    /// The findings someone holds, without reading the whole findings table: the same rows, shape and order that
+    /// <see cref="ListFindings"/> (no filter) gives them, so callers can keep their grouping code unchanged.
+    /// <paramref name="holder"/> is the lower-cased identity to look for, or null for "held by anyone"
+    /// (the Workflows page); an empty string means no identity is configured, which cannot be narrowed.
+    /// With <paramref name="automationEligible"/> the open, no-PR, "Patch Available"-or-undecided findings only.
+    /// </summary>
+    /// <remarks>
+    /// The SQL only has to be a safe superset of the callers' exact rules (who holds a package is the assignment's
+    /// assignee, else the triage owner; the verdict can also come from the references), which the callers still apply
+    /// to these rows. It reads findings only for CVEs that have a holder row (assignments and triage are human-entered
+    /// and small), computing the per-CVE ranking over all of that CVE's findings so the order matches.
+    /// </remarks>
+    public static List<Row> ListHeldFindings(DbConnection c, string? holder, bool automationEligible)
+    {
+        var ps = new List<(string, object?)>();
+        string restrict, holderPredicate;
+        if (holder is null)
+        {
+            restrict = "WHERE f.cve_id = ANY(ARRAY(SELECT cve_id FROM assignments WHERE COALESCE(assignee_email, '') <> '' " +
+                       "UNION SELECT cve_id FROM finding_triage WHERE COALESCE(owner, '') <> ''))";
+            holderPredicate = "(COALESCE(a.assignee_email, '') <> '' OR COALESCE(t.owner, '') <> '')";
+        }
+        else if (holder.Length == 0)
+        {
+            restrict = "";
+            holderPredicate = "TRUE";
+        }
+        else
+        {
+            // strpos, not =: a superset that ignores how the stored value is padded or cased
+            // ANY(ARRAY(...)) rather than IN (subquery): the planner then looks the CVEs up through idx_findings_cve
+            // instead of scanning every finding (measured: ~0.14 s against ~0.5 s for the scan, ~15 s for the old fetch)
+            restrict = "WHERE f.cve_id = ANY(ARRAY(SELECT cve_id FROM assignments WHERE strpos(LOWER(COALESCE(assignee_email, '')), @me) > 0 " +
+                       "UNION SELECT cve_id FROM finding_triage WHERE strpos(LOWER(COALESCE(owner, '')), @me) > 0))";
+            holderPredicate = "(strpos(LOWER(COALESCE(a.assignee_email, '')), @me) > 0 OR strpos(LOWER(COALESCE(t.owner, '')), @me) > 0)";
+            ps.Add(("me", holder));
+        }
+        var where = new List<string> { holderPredicate };
+        if (automationEligible)
+        {
+            where.Add("f.status = 'affected'");
+            where.Add(@"COALESCE(t.github_pr_number, '') !~ '\S'");
+            // final verdict: the triage override if there is one, else "Patch Available" iff a fix link exists
+            where.Add("(COALESCE(t.final_verdict, '') = 'Patch Available' OR (COALESCE(t.final_verdict, '') = '' " +
+                      "AND (COALESCE(f.upstream_fix, '') <> '' OR COALESCE(f.refs, '') NOT IN ('', '[]'))))");
+        }
+        var rows = Sql.Query(c,
+            $"SELECT f.* FROM (SELECT f.*, {RescoreAndWindowColumns} FROM findings f " +
+            $"LEFT JOIN cve_rescores rs ON rs.cve_id = f.cve_id {restrict}) f " +
+            "LEFT JOIN assignments a ON a.cve_id = f.cve_id AND a.package_name = f.package_name " +
+            "LEFT JOIN finding_triage t ON t.cve_id = f.cve_id AND t.branch = COALESCE(f.branch, '') AND t.spec_path = COALESCE(f.spec_path, '') " +
+            $"WHERE {string.Join(" AND ", where)} ORDER BY {FindingOrder}",
+            ps.ToArray());
+        ShapeFindingRows(rows);
+        return rows;
     }
 
     public static Row? GetRescore(DbConnection c, string cveId) =>
@@ -381,6 +452,46 @@ public static class Repo
         return rows;
     }
 
+    /// <summary>
+    /// The assignments for just these (cve, package) pairs, shaped like <see cref="ListAssignments"/> rows (with
+    /// their comments), so decorating a page of findings does not read every assignment and comment.
+    /// </summary>
+    public static Dictionary<(string, string), Row> AssignmentsFor(DbConnection c, IEnumerable<(string CveId, string Package)> pairs)
+    {
+        var list = pairs.Distinct().ToList();
+        var result = new Dictionary<(string, string), Row>();
+        if (list.Count == 0) return result;
+        var rows = Sql.Query(c,
+            "SELECT a.* FROM assignments a JOIN unnest(@c::text[], @p::text[]) AS k(cve_id, package_name) " +
+            "ON a.cve_id = k.cve_id AND a.package_name = k.package_name ORDER BY a.created_at DESC",
+            ("c", list.Select(x => x.CveId).ToArray()), ("p", list.Select(x => x.Package).ToArray()));
+        AttachAssignmentComments(c, rows);
+        foreach (var item in rows) result[(item.Str("cve_id"), item.Str("package_name"))] = item;
+        return result;
+    }
+
+    /// <summary>The newest assignment for a CVE (what the CVE page shows), with its comments.</summary>
+    public static Row? AssignmentForCve(DbConnection c, string cveId)
+    {
+        var rows = Sql.Query(c, "SELECT * FROM assignments WHERE cve_id = @c ORDER BY created_at DESC LIMIT 1", ("c", cveId));
+        AttachAssignmentComments(c, rows);
+        return rows.FirstOrDefault();
+    }
+
+    static void AttachAssignmentComments(DbConnection c, List<Row> rows)
+    {
+        if (rows.Count == 0) return;
+        var ids = rows.Select(r => (int)r.Long("id")).ToArray();
+        var by = new Dictionary<long, List<Row>>();
+        foreach (var cm in Sql.Query(c, "SELECT * FROM assignment_comments WHERE assignment_id = ANY(@ids) ORDER BY id", ("ids", ids)))
+        {
+            var aid = cm.Long("assignment_id");
+            if (!by.TryGetValue(aid, out var list)) by[aid] = list = new();
+            list.Add(cm);
+        }
+        foreach (var r in rows) r["comments"] = by.TryGetValue(r.Long("id"), out var l) ? l : new List<Row>();
+    }
+
     public static Row? GetAssignment(DbConnection c, long id)
     {
         var row = Sql.One(c, "SELECT * FROM assignments WHERE id = @i", ("i", (int)id));
@@ -415,6 +526,21 @@ public static class Repo
     {
         var index = new Dictionary<FindingKey, Row>();
         foreach (var row in Sql.Query(c, "SELECT * FROM finding_triage"))
+            index[FindingKey.Of(row)] = row;
+        return index;
+    }
+
+    /// <summary>The triage records for just these findings (same rows as <see cref="TriageIndex"/>).</summary>
+    public static Dictionary<FindingKey, Row> TriageFor(DbConnection c, IEnumerable<FindingKey> keys)
+    {
+        var list = keys.Distinct().ToList();
+        var index = new Dictionary<FindingKey, Row>();
+        if (list.Count == 0) return index;
+        foreach (var row in Sql.Query(c,
+                     "SELECT t.* FROM finding_triage t JOIN unnest(@c::text[], @b::text[], @s::text[]) AS k(cve_id, branch, spec_path) " +
+                     "ON t.cve_id = k.cve_id AND t.branch = k.branch AND t.spec_path = k.spec_path",
+                     ("c", list.Select(k => k.CveId).ToArray()), ("b", list.Select(k => k.Branch).ToArray()),
+                     ("s", list.Select(k => k.SpecPath).ToArray())))
             index[FindingKey.Of(row)] = row;
         return index;
     }
@@ -531,6 +657,22 @@ public static class Repo
         return index;
     }
 
+    /// <summary>The dispute summaries for just these findings (same rows as <see cref="DisputeIndex"/>; the newest wins).</summary>
+    public static Dictionary<FindingKey, Row> DisputesFor(DbConnection c, IEnumerable<FindingKey> keys)
+    {
+        var list = keys.Distinct().ToList();
+        var index = new Dictionary<FindingKey, Row>();
+        if (list.Count == 0) return index;
+        foreach (var r in Sql.Query(c,
+                     "SELECT d.id, d.cve_id, d.branch, d.spec_path, d.status FROM disputes d " +
+                     "JOIN unnest(@c::text[], @b::text[], @s::text[]) AS k(cve_id, branch, spec_path) " +
+                     "ON d.cve_id = k.cve_id AND COALESCE(d.branch, '') = k.branch AND COALESCE(d.spec_path, '') = k.spec_path ORDER BY d.id",
+                     ("c", list.Select(k => k.CveId).ToArray()), ("b", list.Select(k => k.Branch).ToArray()),
+                     ("s", list.Select(k => k.SpecPath).ToArray())))
+            index[FindingKey.Of(r)] = new Row { ["id"] = r.Get("id"), ["status"] = r.Get("status") };
+        return index;
+    }
+
     // -- triage list ----------------------------------------------------------
     static readonly string[] FlatTriage =
     {
@@ -640,6 +782,36 @@ public static class Repo
 
     public static List<Row> ListAutomationRequests(DbConnection c) =>
         Sql.Query(c, "SELECT * FROM automation_requests ORDER BY id DESC").Select(AutomationRow).ToList();
+
+    /// <summary>
+    /// For each package key: whether a request is queued or running, and its three newest requests (newest first).
+    /// Only these packages are read, and only their three newest rows are returned.
+    /// </summary>
+    public static Dictionary<(string, string, string), (bool Busy, List<Row> Recent)> AutomationRequestsFor(
+        DbConnection c, IEnumerable<(string Package, string Branch, string SpecPath)> keys)
+    {
+        var list = keys.Distinct().ToList();
+        var result = new Dictionary<(string, string, string), (bool, List<Row>)>();
+        if (list.Count == 0) return result;
+        const string part = "PARTITION BY r.package_name, r.branch, r.spec_path";
+        var rows = Sql.Query(c,
+            "SELECT * FROM (SELECT r.*, ROW_NUMBER() OVER (" + part + " ORDER BY r.id DESC) AS vx_rn, " +
+            "BOOL_OR(r.status IN ('queued', 'running')) OVER (" + part + ") AS vx_busy " +
+            "FROM automation_requests r JOIN unnest(@p::text[], @b::text[], @s::text[]) AS k(package_name, branch, spec_path) " +
+            "ON r.package_name = k.package_name AND COALESCE(r.branch, '') = k.branch AND COALESCE(r.spec_path, '') = k.spec_path) x " +
+            "WHERE vx_rn <= 3 ORDER BY id DESC",
+            ("p", list.Select(k => k.Package).ToArray()), ("b", list.Select(k => k.Branch).ToArray()),
+            ("s", list.Select(k => k.SpecPath).ToArray()));
+        foreach (var r in rows)
+        {
+            var busy = r.Get("vx_busy") is true;
+            r.Remove("vx_rn"); r.Remove("vx_busy");
+            var key = (r.Str("package_name"), r.Str("branch"), r.Str("spec_path"));
+            if (!result.TryGetValue(key, out var entry)) result[key] = entry = (busy, new List<Row>());
+            entry.Item2.Add(AutomationRow(r));
+        }
+        return result;
+    }
 
     public static Row? ClaimAutomationRequest(DbConnection c)
     {
