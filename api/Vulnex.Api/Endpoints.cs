@@ -56,12 +56,13 @@ public static class Endpoints
 
     // -- decoration ------------------------------------------------------------
     /// <summary>Attach triage state, patch availability, links and the Deep view.</summary>
-    static void DecorateFindings(DbConnection conn, List<Row> findings, Row? package = null, Row? enrichment = null, bool slim = false)
+    internal static void DecorateFindings(DbConnection conn, List<Row> findings, Row? package = null, Row? enrichment = null, bool slim = false)
     {
-        var assignments = new Dictionary<(string, string), Row>();
-        foreach (var item in Repo.ListAssignments(conn)) assignments[(item.Str("cve_id"), item.Str("package_name"))] = item;
-        var records = Repo.TriageIndex(conn);
-        var disputes = Repo.DisputeIndex(conn);
+        // Only the state of these findings is read, not every assignment, triage record and dispute.
+        var keys = findings.Select(FindingKey.Of).ToList();
+        var assignments = Repo.AssignmentsFor(conn, findings.Select(f => (f.Str("cve_id"), f.Str("package_name"))));
+        var records = Repo.TriageFor(conn, keys);
+        var disputes = Repo.DisputesFor(conn, keys);
         foreach (var finding in findings)
         {
             var key = FindingKey.Of(finding);
@@ -83,10 +84,12 @@ public static class Endpoints
     }
 
     // -- automation ------------------------------------------------------------
-    static List<Row> AutomationPackages(DbConnection conn)
+    internal static List<Row> AutomationPackages(DbConnection conn)
     {
         var me = Cfg.AutomationEmail.Trim().ToLowerInvariant();
-        var (rows, _) = Repo.ListFindings(conn, new Repo.FindingFilter(), 1_000_000, 0);
+        // Only findings the automation account could hold and that are still open without a PR, not the whole table.
+        // The exact eligibility rules below still decide; the query just narrows what they look at.
+        var rows = Repo.ListHeldFindings(conn, me, automationEligible: true);
         DecorateFindings(conn, rows, slim: true);
         var groups = new Dictionary<(string, string, string), Row>();
         var order = new List<(string, string, string)>();
@@ -111,15 +114,15 @@ public static class Endpoints
             }
             ((List<Row>)group["items"]!).Add(row);
         }
-        var requests = Repo.ListAutomationRequests(conn);
+        var requests = Repo.AutomationRequestsFor(conn, groups.Keys);
         foreach (var group in groups.Values)
         {
             var items = (List<Row>)group["items"]!;
             items.Sort((a, b) => string.CompareOrdinal(a.Str("cve_id"), b.Str("cve_id")));
             var k = (group.Str("package_name"), group.Str("branch"), group.Str("spec_path"));
-            bool Same(Row r) => (r.Str("package_name"), r.Str("branch"), r.Str("spec_path")) == k;
-            group["busy"] = requests.Any(r => (r.Str("status") is "queued" or "running") && Same(r));
-            group["requests"] = requests.Where(Same).Take(3).ToList();
+            var known = requests.TryGetValue(k, out var entry);
+            group["busy"] = known && entry.Busy;
+            group["requests"] = known ? entry.Recent : new List<Row>();
         }
         return groups.Values
             .OrderBy(g => g.Str("package_name").ToLowerInvariant(), StringComparer.Ordinal)
@@ -347,7 +350,7 @@ public static class Endpoints
             {
                 findings = Repo.FindingsForCve(conn, cveId);
                 cached = Repo.GetCachedCve(conn, cveId);
-                assignment = Repo.ListAssignments(conn).FirstOrDefault(a => a.Str("cve_id") == cveId);
+                assignment = Repo.AssignmentForCve(conn, cveId);
             }
             if (findings.Count == 0) throw new HttpError(404, "CVE not found in the current scan");
 
@@ -373,11 +376,13 @@ public static class Endpoints
 
             using (var conn = db.Open())
             {
-                var disputes = Repo.DisputeIndex(conn);
+                var keys = findings.Select(FindingKey.Of).ToList();
+                var disputes = Repo.DisputesFor(conn, keys);
+                var records = Repo.TriageFor(conn, keys);
                 foreach (var finding in findings)
                 {
                     finding["dispute"] = disputes.GetValueOrDefault(FindingKey.Of(finding));
-                    finding["triage"] = Repo.GetTriage(conn, finding.Str("cve_id"), finding.Str("branch"), finding.Str("spec_path"));
+                    finding["triage"] = records.GetValueOrDefault(FindingKey.Of(finding));
                     Triage.DecorateFinding(finding, PackageFor(conn, finding), enrichment);
                 }
             }
@@ -658,7 +663,8 @@ public static class Endpoints
             List<Row> rows;
             using (var conn = db.Open())
             {
-                (rows, _) = Repo.ListFindings(conn, new Repo.FindingFilter(), 1_000_000, 0);
+                // Only findings that someone holds, in the same order as the full list.
+                rows = Repo.ListHeldFindings(conn, holder: null, automationEligible: false);
                 DecorateFindings(conn, rows, slim: true);
             }
             var groups = new Dictionary<string, List<Row>> { [me] = new() };

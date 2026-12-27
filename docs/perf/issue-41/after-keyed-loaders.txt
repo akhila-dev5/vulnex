@@ -1,0 +1,154 @@
+-- PostgreSQL 16.15, 1,000,000 findings (scripts/perf/seed_findings_bench.sql), max_parallel_workers_per_gather=0, work_mem=4MB, shared_buffers=128MB
+-- AFTER: keyed loaders for a 100-finding page / 200 package keys (existing indexes: assignments_cve_id_package_name_key, idx_triage_key).
+
+SET
+SELECT 100
+=== KEYED assignments (100 findings)
+                                                                            QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=116.19..116.20 rows=1 width=126) (actual time=0.480..0.481 rows=0 loops=1)
+   Sort Key: a.created_at DESC
+   Sort Method: quicksort  Memory: 25kB
+   Buffers: shared hit=203, local hit=4
+   InitPlan 1 (returns $0)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.029..0.029 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page  (cost=0.00..15.20 rows=520 width=32) (actual time=0.004..0.010 rows=100 loops=1)
+                 Buffers: local hit=2
+   InitPlan 2 (returns $1)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.016..0.016 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page page_1  (cost=0.00..15.20 rows=520 width=32) (actual time=0.001..0.006 rows=100 loops=1)
+                 Buffers: local hit=2
+   ->  Nested Loop  (cost=0.29..83.16 rows=1 width=126) (actual time=0.461..0.461 rows=0 loops=1)
+         Buffers: shared hit=200, local hit=4
+         ->  Function Scan on k  (cost=0.01..0.11 rows=10 width=64) (actual time=0.071..0.079 rows=100 loops=1)
+               Buffers: local hit=4
+         ->  Index Scan using assignments_cve_id_package_name_key on assignments a  (cost=0.29..8.30 rows=1 width=126) (actual time=0.004..0.004 rows=0 loops=100)
+               Index Cond: ((cve_id = k.cve_id) AND (package_name = k.package_name))
+               Buffers: shared hit=200
+ Planning:
+   Buffers: shared hit=94 read=2
+ Planning Time: 0.270 ms
+ Execution Time: 0.542 ms
+(25 rows)
+
+=== KEYED triage (100 findings)
+                                                                QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop  (cost=49.83..132.75 rows=1 width=155) (actual time=0.707..0.708 rows=0 loops=1)
+   Buffers: shared hit=200, local hit=6
+   InitPlan 1 (returns $0)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.023..0.023 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page  (cost=0.00..15.20 rows=520 width=32) (actual time=0.003..0.009 rows=100 loops=1)
+                 Buffers: local hit=2
+   InitPlan 2 (returns $1)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.017..0.017 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page page_1  (cost=0.00..15.20 rows=520 width=32) (actual time=0.001..0.006 rows=100 loops=1)
+                 Buffers: local hit=2
+   InitPlan 3 (returns $2)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.031..0.031 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page page_2  (cost=0.00..15.20 rows=520 width=32) (actual time=0.001..0.007 rows=100 loops=1)
+                 Buffers: local hit=2
+   ->  Function Scan on k  (cost=0.01..0.11 rows=10 width=96) (actual time=0.101..0.112 rows=100 loops=1)
+         Buffers: local hit=6
+   ->  Index Scan using idx_triage_key on finding_triage t  (cost=0.29..8.31 rows=1 width=155) (actual time=0.006..0.006 rows=0 loops=100)
+         Index Cond: ((cve_id = k.cve_id) AND (branch = k.branch) AND (spec_path = k.spec_path))
+         Buffers: shared hit=200
+ Planning:
+   Buffers: shared hit=100 read=6
+ Planning Time: 0.308 ms
+ Execution Time: 0.743 ms
+(26 rows)
+
+=== KEYED disputes (100 findings)
+                                                                  QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=93.09..93.09 rows=1 width=59) (actual time=0.428..0.430 rows=0 loops=1)
+   Sort Key: d.id
+   Sort Method: quicksort  Memory: 25kB
+   Buffers: shared read=22, local hit=6
+   InitPlan 1 (returns $0)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.023..0.023 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page  (cost=0.00..15.20 rows=520 width=32) (actual time=0.002..0.007 rows=100 loops=1)
+                 Buffers: local hit=2
+   InitPlan 2 (returns $1)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.016..0.017 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page page_1  (cost=0.00..15.20 rows=520 width=32) (actual time=0.001..0.006 rows=100 loops=1)
+                 Buffers: local hit=2
+   InitPlan 3 (returns $2)
+     ->  Aggregate  (cost=16.50..16.51 rows=1 width=32) (actual time=0.019..0.019 rows=1 loops=1)
+           Buffers: local hit=2
+           ->  Seq Scan on page page_2  (cost=0.00..15.20 rows=520 width=32) (actual time=0.001..0.006 rows=100 loops=1)
+                 Buffers: local hit=2
+   ->  Hash Join  (cost=0.28..43.54 rows=1 width=59) (actual time=0.426..0.427 rows=0 loops=1)
+         Hash Cond: ((d.cve_id = k.cve_id) AND (COALESCE(d.branch, ''::text) = k.branch) AND (COALESCE(d.spec_path, ''::text) = k.spec_path))
+         Buffers: shared read=22, local hit=6
+         ->  Seq Scan on disputes d  (cost=0.00..32.00 rows=1000 width=59) (actual time=0.006..0.172 rows=1000 loops=1)
+               Buffers: shared read=22
+         ->  Hash  (cost=0.11..0.11 rows=10 width=96) (actual time=0.120..0.121 rows=100 loops=1)
+               Buckets: 1024  Batches: 1  Memory Usage: 16kB
+               Buffers: local hit=6
+               ->  Function Scan on k  (cost=0.01..0.11 rows=10 width=96) (actual time=0.084..0.093 rows=100 loops=1)
+                     Buffers: local hit=6
+ Planning:
+   Buffers: shared hit=62 read=3
+ Planning Time: 0.210 ms
+ Execution Time: 0.457 ms
+(33 rows)
+
+=== KEYED automation requests (200 package keys)
+SELECT 200
+                                                                                 QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=140.28..140.28 rows=1 width=202) (actual time=1.181..1.186 rows=9 loops=1)
+   Sort Key: r.id DESC
+   Sort Method: quicksort  Memory: 26kB
+   Buffers: shared read=43, local hit=6
+   ->  WindowAgg  (cost=140.22..140.27 rows=1 width=202) (actual time=1.121..1.175 rows=9 loops=1)
+         Filter: ((row_number() OVER (?)) <= 3)
+         Rows Removed by Filter: 66
+         Buffers: shared read=43, local hit=6
+         InitPlan 1 (returns $0)
+           ->  Aggregate  (cost=18.13..18.14 rows=1 width=32) (actual time=0.041..0.042 rows=1 loops=1)
+                 Buffers: local hit=2
+                 ->  Seq Scan on pk  (cost=0.00..16.50 rows=650 width=32) (actual time=0.005..0.017 rows=200 loops=1)
+                       Buffers: local hit=2
+         InitPlan 2 (returns $1)
+           ->  Aggregate  (cost=18.13..18.14 rows=1 width=32) (actual time=0.034..0.035 rows=1 loops=1)
+                 Buffers: local hit=2
+                 ->  Seq Scan on pk pk_1  (cost=0.00..16.50 rows=650 width=32) (actual time=0.001..0.012 rows=200 loops=1)
+                       Buffers: local hit=2
+         InitPlan 3 (returns $2)
+           ->  Aggregate  (cost=18.13..18.14 rows=1 width=32) (actual time=0.044..0.045 rows=1 loops=1)
+                 Buffers: local hit=2
+                 ->  Seq Scan on pk pk_2  (cost=0.00..16.50 rows=650 width=32) (actual time=0.001..0.012 rows=200 loops=1)
+                       Buffers: local hit=2
+         ->  WindowAgg  (cost=85.80..85.83 rows=1 width=201) (actual time=1.089..1.124 rows=75 loops=1)
+               Run Condition: (row_number() OVER (?) <= 3)
+               Buffers: shared read=43, local hit=6
+               ->  Sort  (cost=85.80..85.81 rows=1 width=193) (actual time=1.082..1.087 rows=75 loops=1)
+                     Sort Key: r.package_name, r.branch, r.spec_path, r.id DESC
+                     Sort Method: quicksort  Memory: 37kB
+                     Buffers: shared read=43, local hit=6
+                     ->  Hash Join  (cost=0.28..85.79 rows=1 width=193) (actual time=0.282..0.996 rows=75 loops=1)
+                           Hash Cond: ((r.package_name = k.package_name) AND (COALESCE(r.branch, ''::text) = k.branch) AND (COALESCE(r.spec_path, ''::text) = k.spec_path))
+                           Buffers: shared read=43, local hit=6
+                           ->  Seq Scan on automation_requests r  (cost=0.00..63.00 rows=2000 width=193) (actual time=0.020..0.415 rows=2000 loops=1)
+                                 Buffers: shared read=43
+                           ->  Hash  (cost=0.11..0.11 rows=10 width=96) (actual time=0.244..0.245 rows=200 loops=1)
+                                 Buckets: 1024  Batches: 1  Memory Usage: 22kB
+                                 Buffers: local hit=6
+                                 ->  Function Scan on k  (cost=0.01..0.11 rows=10 width=96) (actual time=0.181..0.199 rows=200 loops=1)
+                                       Buffers: local hit=6
+ Planning:
+   Buffers: shared hit=74 read=3
+ Planning Time: 0.543 ms
+ Execution Time: 1.310 ms
+(44 rows)
+
